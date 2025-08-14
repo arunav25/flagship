@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { serveSchema, serveVariantProblems } from '../rollout.js';
 import { AppError, zodDetails, type ErrorDetail } from '../errors.js';
 import {
   createFlag,
@@ -21,6 +22,7 @@ const fields = {
   defaultVariant: z.string(),
   offVariant: z.string(),
   tags: z.array(z.string().min(1).max(64)).max(20),
+  fallthrough: serveSchema,
 };
 
 const createBody = z.strictObject({
@@ -33,6 +35,7 @@ const createBody = z.strictObject({
   variants: variants.optional(),
   defaultVariant: fields.defaultVariant.optional(),
   offVariant: fields.offVariant.optional(),
+  fallthrough: serveSchema.optional(),
 });
 
 const patchBody = z.strictObject({
@@ -74,6 +77,7 @@ function validateDefinition(d: FlagDefinition): ErrorDetail[] {
   for (const f of ['defaultVariant', 'offVariant'] as const) {
     if (!seen.has(d[f])) out.push({ path: f, message: 'Must be the key of an existing variant' });
   }
+  if (d.fallthrough) out.push(...serveVariantProblems(d.fallthrough, seen, 'fallthrough'));
   if (new Set(d.tags).size !== d.tags.length) out.push({ path: 'tags', message: 'Tags must be unique' });
   return out;
 }
@@ -88,9 +92,15 @@ function parse<T extends z.ZodType>(schema: T, input: unknown, root: string): z.
   return r.data;
 }
 
-const definitionOf = ({ name, description, type, variants, defaultVariant, offVariant, tags }: Flag): FlagDefinition => ({
-  name, description, type, variants, defaultVariant, offVariant, tags,
-});
+/** Stored form: a fallthrough that serves `defaultVariant` is left unset so it follows it. */
+function toStored(d: FlagDefinition): FlagDefinition {
+  const { fallthrough, ...rest } = d;
+  const serves = fallthrough && 'variant' in fallthrough && fallthrough.variant === d.defaultVariant;
+  return fallthrough && !serves ? { ...rest, fallthrough } : rest;
+}
+
+const definitionOf = ({ name, description, type, variants, defaultVariant, offVariant, tags, fallthrough }: Flag): FlagDefinition =>
+  toStored({ name, description, type, variants, defaultVariant, offVariant, tags, fallthrough });
 
 export default async function flagRoutes(app: FastifyInstance): Promise<void> {
   const notFound = (key: string) => new AppError(404, 'not_found', `Flag "${key}" not found`);
@@ -110,11 +120,11 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
     if (missing.length || !vs || !defaultVariant || !offVariant) throw invalid(missing);
     const def: FlagDefinition = {
       name: b.name, description: b.description, type: b.type,
-      variants: vs, defaultVariant, offVariant, tags: b.tags,
+      variants: vs, defaultVariant, offVariant, tags: b.tags, fallthrough: b.fallthrough,
     };
     const problems = validateDefinition(def);
     if (problems.length) throw invalid(problems);
-    return reply.status(201).send(createFlag(app.db, { key: b.key, enabled: b.enabled, ...def }, new Date()));
+    return reply.status(201).send(createFlag(app.db, { key: b.key, enabled: b.enabled, ...toStored(def) }, new Date()));
   });
 
   app.get('/', async (req) => {
@@ -141,13 +151,14 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
     // Read, merge, validate and write run with no await between them.
     const current = need(req.params.key);
     const merged: FlagDefinition = { ...definitionOf(current), ...changes };
+    const stored = toStored(merged);
     const problems = validateDefinition(merged);
     if (problems.length) throw invalid(problems);
     if (current.archived) throw new AppError(409, 'archived', 'Flag is archived; restore it first');
     if (current.version !== version) throw new AppError(409, 'conflict', 'Version does not match');
-    if (JSON.stringify(merged) === JSON.stringify(definitionOf(current))) return current;
+    if (JSON.stringify(stored) === JSON.stringify(definitionOf(current))) return current;
     // The guarded UPDATE (WHERE version = ?) is what rejects stale writers.
-    if (!updateFlag(app.db, current.key, version, merged, new Date())) {
+    if (!updateFlag(app.db, current.key, version, stored, new Date())) {
       throw new AppError(409, 'conflict', 'Version does not match');
     }
     return need(current.key);

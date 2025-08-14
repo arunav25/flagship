@@ -144,4 +144,39 @@ describe('flags API', () => {
     expect(all).not.toContain(KEY);
     for (const l of all.split('\n').filter(Boolean)) expect(JSON.parse(l).level).toBeLessThan(50);
   });
+
+  const rollout = (weights: object[], extra: object = {}) => ({ rollout: { salt: 's', weights, ...extra } });
+  const w = (variant: string, weight: number) => ({ variant, weight });
+
+  it.each([
+    ['sum not 100', rollout([w('on', 30), w('off', 60)]), 'fallthrough.rollout.weights'],
+    ['unknown variant', rollout([w('on', 30), w('nope', 70)]), 'fallthrough.rollout.weights.1.variant'],
+    ['3 decimals', rollout([w('on', 33.333), w('off', 66.67)]), 'fallthrough.rollout.weights.0.weight'],
+    ['duplicate variant', rollout([w('on', 50), w('on', 50)]), 'fallthrough.rollout.weights.1.variant'],
+  ])('rejects invalid fallthrough: %s', async (_name, fallthrough, path) => {
+    app = await make();
+    await create('ft');
+    const res = await call('PATCH', '/ft', { version: 1, fallthrough });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.details).toEqual([{ path, message: expect.any(String) }]);
+    expect((await create('ft2', { fallthrough })).statusCode).toBe(400);
+  });
+
+  it('round-trips a rollout fallthrough and ignores an unchanged PATCH', async () => {
+    app = await make();
+    const fallthrough = rollout([w('on', 33.33), w('off', 66.67)], { bucketBy: 'plan' });
+    const created = await create('ro', { fallthrough });
+    expect(created.statusCode).toBe(201);
+    expect((await call('GET', '/ro')).json().fallthrough).toEqual(fallthrough);
+    const same = await call('PATCH', '/ro', { version: 1, fallthrough });
+    expect(same.json().version).toBe(1);
+  });
+
+  it('serves defaultVariant when unset and follows a default change', async () => {
+    app = await make();
+    await create('fd');
+    expect((await call('GET', '/fd')).json().fallthrough).toEqual({ variant: 'on' });
+    const res = await call('PATCH', '/fd', { version: 1, defaultVariant: 'off' });
+    expect(res.json().fallthrough).toEqual({ variant: 'off' });
+  });
 });
