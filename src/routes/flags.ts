@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { serveSchema, serveVariantProblems } from '../rollout.js';
+import { ruleProblems, rulesSchema } from '../rules.js';
 import { AppError, zodDetails, type ErrorDetail } from '../errors.js';
 import {
   createFlag,
@@ -23,6 +24,7 @@ const fields = {
   offVariant: z.string(),
   tags: z.array(z.string().min(1).max(64)).max(20),
   fallthrough: serveSchema,
+  rules: rulesSchema,
 };
 
 const createBody = z.strictObject({
@@ -36,6 +38,7 @@ const createBody = z.strictObject({
   defaultVariant: fields.defaultVariant.optional(),
   offVariant: fields.offVariant.optional(),
   fallthrough: serveSchema.optional(),
+  rules: rulesSchema.default([]),
 });
 
 const patchBody = z.strictObject({
@@ -78,6 +81,7 @@ function validateDefinition(d: FlagDefinition): ErrorDetail[] {
     if (!seen.has(d[f])) out.push({ path: f, message: 'Must be the key of an existing variant' });
   }
   if (d.fallthrough) out.push(...serveVariantProblems(d.fallthrough, seen, 'fallthrough'));
+  out.push(...ruleProblems(d.rules ?? [], seen));
   if (new Set(d.tags).size !== d.tags.length) out.push({ path: 'tags', message: 'Tags must be unique' });
   return out;
 }
@@ -94,13 +98,17 @@ function parse<T extends z.ZodType>(schema: T, input: unknown, root: string): z.
 
 /** Stored form: a fallthrough that serves `defaultVariant` is left unset so it follows it. */
 function toStored(d: FlagDefinition): FlagDefinition {
-  const { fallthrough, ...rest } = d;
+  const { fallthrough, rules, ...rest } = d;
   const serves = fallthrough && 'variant' in fallthrough && fallthrough.variant === d.defaultVariant;
-  return fallthrough && !serves ? { ...rest, fallthrough } : rest;
+  return {
+    ...rest,
+    ...(fallthrough && !serves && { fallthrough }),
+    ...(rules && rules.length > 0 && { rules }),
+  };
 }
 
-const definitionOf = ({ name, description, type, variants, defaultVariant, offVariant, tags, fallthrough }: Flag): FlagDefinition =>
-  toStored({ name, description, type, variants, defaultVariant, offVariant, tags, fallthrough });
+const definitionOf = ({ name, description, type, variants, defaultVariant, offVariant, tags, fallthrough, rules }: Flag): FlagDefinition =>
+  toStored({ name, description, type, variants, defaultVariant, offVariant, tags, fallthrough, rules });
 
 export default async function flagRoutes(app: FastifyInstance): Promise<void> {
   const notFound = (key: string) => new AppError(404, 'not_found', `Flag "${key}" not found`);
@@ -120,7 +128,7 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
     if (missing.length || !vs || !defaultVariant || !offVariant) throw invalid(missing);
     const def: FlagDefinition = {
       name: b.name, description: b.description, type: b.type,
-      variants: vs, defaultVariant, offVariant, tags: b.tags, fallthrough: b.fallthrough,
+      variants: vs, defaultVariant, offVariant, tags: b.tags, fallthrough: b.fallthrough, rules: b.rules,
     };
     const problems = validateDefinition(def);
     if (problems.length) throw invalid(problems);

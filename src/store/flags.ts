@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AppError } from '../errors.js';
 import type { Serve } from '../rollout.js';
+import type { Rule } from '../rules.js';
 
 export type FlagType = 'boolean' | 'string' | 'number' | 'json';
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
@@ -18,9 +19,12 @@ export interface FlagDefinition {
   tags: string[];
   /** Stored only when it differs from `{ variant: defaultVariant }`. */
   fallthrough?: Serve;
+  /** Stored only when non-empty. */
+  rules?: Rule[];
 }
 export interface Flag extends FlagDefinition {
   fallthrough: Serve;
+  rules: Rule[];
   key: string;
   enabled: boolean;
   archived: boolean;
@@ -54,6 +58,7 @@ export function rowToFlag(r: Row): Flag {
     key: r.key,
     ...def,
     fallthrough: def.fallthrough ?? { variant: def.defaultVariant },
+    rules: def.rules ?? [],
     enabled: r.enabled === 1,
     archived: r.archived === 1,
     version: r.version,
