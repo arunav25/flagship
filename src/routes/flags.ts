@@ -1,0 +1,163 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { AppError, zodDetails, type ErrorDetail } from '../errors.js';
+import {
+  createFlag,
+  getFlag,
+  listFlags,
+  setArchived,
+  updateFlag,
+  type Flag,
+  type FlagDefinition,
+} from '../store/flags.js';
+
+const bool = z.enum(['true', 'false']).transform((v) => v === 'true');
+
+const variants = z.array(z.strictObject({ key: z.string().min(1).max(64), value: z.json() })).min(1).max(50);
+const fields = {
+  name: z.string().min(1).max(200),
+  description: z.string().max(2000),
+  variants,
+  defaultVariant: z.string(),
+  offVariant: z.string(),
+  tags: z.array(z.string().min(1).max(64)).max(20),
+};
+
+const createBody = z.strictObject({
+  key: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,63}$/, 'must match ^[a-z0-9][a-z0-9_.-]{0,63}$'),
+  type: z.enum(['boolean', 'string', 'number', 'json']),
+  enabled: z.boolean().default(false),
+  ...fields,
+  description: fields.description.default(''),
+  tags: fields.tags.default([]),
+  variants: variants.optional(),
+  defaultVariant: fields.defaultVariant.optional(),
+  offVariant: fields.offVariant.optional(),
+});
+
+const patchBody = z.strictObject({
+  version: z.number().int().positive(),
+  ...z.object(fields).partial().shape,
+});
+
+const listQuery = z.object({
+  tag: z.string().min(1).optional(),
+  enabled: bool.optional(),
+  includeArchived: bool.default(false),
+  limit: z
+    .string()
+    .regex(/^\d+$/, 'must be an integer')
+    .transform(Number)
+    .pipe(z.number().int().min(1).max(200))
+    .default(50),
+  cursor: z.string().max(256).optional(),
+});
+
+const valueChecks = {
+  boolean: z.boolean(),
+  string: z.string(),
+  number: z.number().finite(),
+  json: z.json(),
+};
+
+/** Checks cross-field rules on a complete definition. */
+function validateDefinition(d: FlagDefinition): ErrorDetail[] {
+  const out: ErrorDetail[] = [];
+  const seen = new Set<string>();
+  d.variants.forEach((v, i) => {
+    if (seen.has(v.key)) out.push({ path: `variants.${i}.key`, message: 'Variant keys must be unique' });
+    seen.add(v.key);
+    if (!valueChecks[d.type].safeParse(v.value).success) {
+      out.push({ path: `variants.${i}.value`, message: `Value must be of type ${d.type}` });
+    }
+  });
+  for (const f of ['defaultVariant', 'offVariant'] as const) {
+    if (!seen.has(d[f])) out.push({ path: f, message: 'Must be the key of an existing variant' });
+  }
+  if (new Set(d.tags).size !== d.tags.length) out.push({ path: 'tags', message: 'Tags must be unique' });
+  return out;
+}
+
+function invalid(details: ErrorDetail[]): AppError {
+  return new AppError(400, 'validation_error', 'Invalid request', details);
+}
+
+function parse<T extends z.ZodType>(schema: T, input: unknown, root: string): z.output<T> {
+  const r = schema.safeParse(input ?? {});
+  if (!r.success) throw invalid(zodDetails(r.error, root));
+  return r.data;
+}
+
+const definitionOf = ({ name, description, type, variants, defaultVariant, offVariant, tags }: Flag): FlagDefinition => ({
+  name, description, type, variants, defaultVariant, offVariant, tags,
+});
+
+export default async function flagRoutes(app: FastifyInstance): Promise<void> {
+  const notFound = (key: string) => new AppError(404, 'not_found', `Flag "${key}" not found`);
+  const need = (key: string): Flag => getFlag(app.db, key) ?? ((): never => { throw notFound(key); })();
+
+  app.post('/', async (req, reply) => {
+    const b = parse(createBody, req.body, 'body');
+    let { variants: vs, defaultVariant, offVariant } = b;
+    if (b.type === 'boolean' && vs === undefined) {
+      vs = [{ key: 'on', value: true }, { key: 'off', value: false }];
+      defaultVariant ??= 'on';
+      offVariant ??= 'off';
+    }
+    const missing = (['variants', 'defaultVariant', 'offVariant'] as const)
+      .filter((f) => ({ variants: vs, defaultVariant, offVariant })[f] === undefined)
+      .map((path) => ({ path, message: 'Required' }));
+    if (missing.length || !vs || !defaultVariant || !offVariant) throw invalid(missing);
+    const def: FlagDefinition = {
+      name: b.name, description: b.description, type: b.type,
+      variants: vs, defaultVariant, offVariant, tags: b.tags,
+    };
+    const problems = validateDefinition(def);
+    if (problems.length) throw invalid(problems);
+    return reply.status(201).send(createFlag(app.db, { key: b.key, enabled: b.enabled, ...def }, new Date()));
+  });
+
+  app.get('/', async (req) => {
+    const q = parse(listQuery, req.query, 'query');
+    let after: string | undefined;
+    if (q.cursor !== undefined) {
+      if (!/^[A-Za-z0-9_-]+$/.test(q.cursor)) throw invalid([{ path: 'cursor', message: 'Invalid cursor' }]);
+      after = Buffer.from(q.cursor, 'base64url').toString('utf8');
+    }
+    const rows = listFlags(app.db, {
+      tag: q.tag, enabled: q.enabled, includeArchived: q.includeArchived, limit: q.limit + 1, after,
+    });
+    const items = rows.slice(0, q.limit);
+    const last = items.at(-1);
+    const nextCursor = rows.length > q.limit && last ? Buffer.from(last.key).toString('base64url') : null;
+    return { items, nextCursor };
+  });
+
+  app.get<{ Params: { key: string } }>('/:key', async (req) => need(req.params.key));
+
+  app.patch<{ Params: { key: string } }>('/:key', async (req) => {
+    const { version, ...changes } = parse(patchBody, req.body, 'body');
+    if (Object.keys(changes).length === 0) throw invalid([{ path: 'body', message: 'No editable field given' }]);
+    // Read, merge, validate and write run with no await between them.
+    const current = need(req.params.key);
+    const merged: FlagDefinition = { ...definitionOf(current), ...changes };
+    const problems = validateDefinition(merged);
+    if (problems.length) throw invalid(problems);
+    if (current.archived) throw new AppError(409, 'archived', 'Flag is archived; restore it first');
+    if (current.version !== version) throw new AppError(409, 'conflict', 'Version does not match');
+    if (JSON.stringify(merged) === JSON.stringify(definitionOf(current))) return current;
+    // The guarded UPDATE (WHERE version = ?) is what rejects stale writers.
+    if (!updateFlag(app.db, current.key, version, merged, new Date())) {
+      throw new AppError(409, 'conflict', 'Version does not match');
+    }
+    return need(current.key);
+  });
+
+  app.delete<{ Params: { key: string } }>('/:key', async (req) => {
+    return setArchived(app.db, req.params.key, true, new Date()) ?? need(req.params.key);
+  });
+
+  app.post<{ Params: { key: string } }>('/:key/restore', async (req) => {
+    return setArchived(app.db, req.params.key, false, new Date()) ?? need(req.params.key);
+  });
+}

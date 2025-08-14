@@ -3,6 +3,8 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config.js';
 import { errorHandler, notFoundHandler } from './errors.js';
+import authPlugin from './auth.js';
+import flagRoutes from './routes/flags.js';
 import healthRoutes from './routes/health.js';
 import { migrate, openDatabase } from './store/db.js';
 
@@ -61,5 +63,15 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
   app.setErrorHandler(errorHandler);
   app.setNotFoundHandler(notFoundHandler);
   await app.register(healthRoutes);
+  if (config.apiKeys.length === 0) {
+    app.log.warn('FLAGSHIP_API_KEYS is empty: every /api/v1 request will get 401');
+  }
+  await app.register(
+    async (v1) => {
+      await v1.register(authPlugin);
+      await v1.register(flagRoutes, { prefix: '/flags' });
+    },
+    { prefix: '/api/v1' },
+  );
   return app;
 }

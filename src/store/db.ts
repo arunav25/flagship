@@ -8,7 +8,26 @@ export interface Migration {
 }
 
 /** Ordered list. Append only; never reorder or edit applied entries. */
-export const migrations: readonly Migration[] = [];
+export const migrations: readonly Migration[] = [
+  {
+    name: 'create_flags',
+    up(db) {
+      db.exec(`
+        CREATE TABLE flags (
+          key         TEXT PRIMARY KEY,
+          definition  TEXT NOT NULL,
+          enabled     INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+          archived    INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+          version     INTEGER NOT NULL DEFAULT 1,
+          created_at  TEXT NOT NULL,
+          updated_at  TEXT NOT NULL,
+          archived_at TEXT
+        ) WITHOUT ROWID;
+        CREATE INDEX flags_enabled ON flags(enabled);
+      `);
+    },
+  },
+];
 
 export function openDatabase(path: string): DatabaseSync {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
