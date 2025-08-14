@@ -43,3 +43,11 @@ Every `/api/v1` route needs `Authorization: Bearer <key>` with a key from `FLAGS
 | `POST /api/v1/flags/:key/restore` | Restore an archived flag. |
 
 Errors use `{"error":{"code","message","details?"}}`. Validation errors list `details` as `{path, message}`. A boolean flag created without `variants` gets `on=true` and `off=false`.
+
+## Fallthrough and rollouts
+
+A flag has a `fallthrough` serve, set on `POST` and `PATCH`. It is `{"variant":"<key>"}` or `{"rollout":{"bucketBy":"<attribute>","salt":"<text>","weights":[{"variant":"<key>","weight":30},{"variant":"<key>","weight":70}]}}`. If unset, it serves `defaultVariant` and follows it when it changes.
+
+Weights are percentages with at most 2 decimals, they list each variant once, and they sum to exactly 100. Each variant must exist on the flag. Anything else gives 400. `bucketBy` defaults to the context `key`; the evaluator resolves it.
+
+The bucket is the first 48 bits of SHA-256 of `flagKey + "." + salt + "." + unitValue` (empty salt if unset), modulo 10000. Weights take contiguous bucket ranges in declaration order. This hash never changes.
