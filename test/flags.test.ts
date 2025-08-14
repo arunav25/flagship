@@ -179,4 +179,53 @@ describe('flags API', () => {
     const res = await call('PATCH', '/fd', { version: 1, defaultVariant: 'off' });
     expect(res.json().fallthrough).toEqual({ variant: 'off' });
   });
+
+  describe('targeting rules', () => {
+    const cond = (operator: string, values?: unknown[]) => ({ attribute: 'a', operator, values });
+    const rule = (c: object, extra: object = {}) => ({ conditions: [c], serve: { variant: 'on' }, ...extra });
+
+    it('stores rules in order, fills ids, and reads old flags as having none', async () => {
+      app = await make();
+      const res = await create('r', { rules: [rule(cond('eq', ['x'])), rule(cond('exists'), { id: 'mine' })] });
+      expect(res.statusCode).toBe(201);
+      const rules = res.json().rules;
+      expect(rules.map((r: { id: string }) => r.id)).toEqual([expect.any(String), 'mine']);
+      expect(rules[1].conditions[0].values).toEqual([]);
+      expect((await call('GET', '/r')).json().rules).toEqual(rules);
+      expect((await create('plain')).json().rules).toEqual([]);
+    });
+
+    it.each([
+      ['an invalid regex', cond('matches', ['(']), 'values.0'],
+      ['an over-long regex', cond('matches', ['a'.repeat(201)]), 'values.0'],
+      ['a string for a number operator', cond('gt', ['5']), 'values.0'],
+      ['values on exists', cond('exists', ['x']), 'values'],
+      ['a bad version', cond('semverGt', ['abc']), 'values.0'],
+    ])('rejects %s with 400 on create and update', async (_name, c, path) => {
+      app = await make();
+      const bad = await create('bad', { rules: [rule(c)] });
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json().error.code).toBe('validation_error');
+      expect(bad.json().error.details[0].path).toBe(`rules.0.conditions.0.${path}`);
+      await create('ok');
+      expect((await call('PATCH', '/ok', { version: 1, rules: [rule(c)] })).statusCode).toBe(400);
+    });
+
+    it('rejects empty conditions, duplicate ids and unknown variants', async () => {
+      app = await make();
+      const r = (x: object) => create('x', { rules: x });
+      expect((await r([{ conditions: [], serve: { variant: 'on' } }])).statusCode).toBe(400);
+      expect((await r([rule(cond('exists'), { id: 'd' }), rule(cond('exists'), { id: 'd' })])).statusCode).toBe(400);
+      expect((await r([rule(cond('exists'), { serve: { variant: 'nope' } })])).statusCode).toBe(400);
+    });
+
+    it('keeps the version when the same rules are sent again', async () => {
+      app = await make();
+      const rules = (await create('r', { rules: [rule(cond('eq', ['x']))] })).json().rules;
+      const same = await call('PATCH', '/r', { version: 1, rules });
+      expect(same.json().version).toBe(1);
+      const changed = await call('PATCH', '/r', { version: 1, rules: [] });
+      expect(changed.json()).toMatchObject({ version: 2, rules: [] });
+    });
+  });
 });

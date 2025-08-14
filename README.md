@@ -51,3 +51,21 @@ A flag has a `fallthrough` serve, set on `POST` and `PATCH`. It is `{"variant":"
 Weights are percentages with at most 2 decimals, they list each variant once, and they sum to exactly 100. Each variant must exist on the flag. Anything else gives 400. `bucketBy` defaults to the context `key`; the evaluator resolves it.
 
 The bucket is the first 48 bits of SHA-256 of `flagKey + "." + salt + "." + unitValue` (empty salt if unset), modulo 10000. Weights take contiguous bucket ranges in declaration order. This hash never changes.
+
+## Targeting rules
+
+A flag has an ordered `rules` list: `{ id?, description?, conditions, serve }`. The first rule whose conditions all match decides what is served. `id` is generated when missing, so a PATCH that sends rules without ids counts as a change. The evaluation context is `{ "key": string, ...attributes }`; attribute values are strings, numbers, booleans, or arrays of those.
+
+A condition is `{ attribute, operator, values }`. It matches if any one value matches. For an array attribute, any element may match.
+
+| Operator | Matches when |
+| --- | --- |
+| `eq`, `in` | an element strictly equals a value |
+| `neq`, `notIn` | no element equals a value (the attribute must exist) |
+| `contains`, `startsWith`, `endsWith` | a string contains, starts with, or ends with a value |
+| `matches` | a string matches a regex (at most 200 characters, 10 patterns) |
+| `gt`, `gte`, `lt`, `lte` | a number compares to a value; strings never match |
+| `semverGt`, `semverLt` | a `major.minor.patch[-prerelease]` string compares to a value |
+| `exists`, `notExists` | the attribute is present or absent (no `values`) |
+
+A missing attribute matches only `notExists`. Regexes from users can be slow on hostile patterns; the length cap limits this but does not remove it.
