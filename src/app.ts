@@ -1,0 +1,65 @@
+import { randomUUID } from 'node:crypto';
+import Fastify, { type FastifyInstance } from 'fastify';
+import type { DatabaseSync } from 'node:sqlite';
+import type { Config } from './config.js';
+import { errorHandler, notFoundHandler } from './errors.js';
+import healthRoutes from './routes/health.js';
+import { migrate, openDatabase } from './store/db.js';
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    db: DatabaseSync;
+    config: Config;
+  }
+}
+
+const REQUEST_ID = /^[A-Za-z0-9._-]{1,128}$/;
+
+export async function buildApp(config: Config): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: {
+      level: config.logLevel,
+      base: { pid: process.pid },
+      redact: {
+        paths: [
+          'req.headers.authorization',
+          'req.headers["x-api-key"]',
+          'req.headers.cookie',
+          'apiKeys',
+          '*.apiKeys',
+        ],
+        censor: '[redacted]',
+      },
+    },
+    requestIdHeader: false,
+    genReqId: (req) => {
+      const inbound = req.headers['x-request-id'];
+      return typeof inbound === 'string' && REQUEST_ID.test(inbound) ? inbound : randomUUID();
+    },
+    bodyLimit: 1_048_576,
+    requestTimeout: 30_000,
+    connectionTimeout: 10_000,
+    keepAliveTimeout: 5_000,
+  });
+
+  const db = openDatabase(config.dbPath);
+  try {
+    migrate(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  app.decorate('db', db);
+  app.decorate('config', config);
+  app.addHook('onClose', async () => {
+    db.close();
+  });
+  app.addHook('onSend', async (req, reply) => {
+    void reply.header('x-request-id', req.id);
+  });
+
+  app.setErrorHandler(errorHandler);
+  app.setNotFoundHandler(notFoundHandler);
+  await app.register(healthRoutes);
+  return app;
+}
