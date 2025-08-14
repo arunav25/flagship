@@ -22,9 +22,24 @@ npm start          # node dist/server.js
 | `PORT` | `3000` | Integer from 1 to 65535. |
 | `HOST` | `0.0.0.0` | This address exposes the service on all interfaces. Use `127.0.0.1` for local-only use. |
 | `FLAGSHIP_DB_PATH` | `./data/flagship.db` | SQLite file. `:memory:` is allowed. |
-| `FLAGSHIP_API_KEYS` | none | Comma-separated. Required when `NODE_ENV=production`. API key auth arrives in a later task. |
+| `FLAGSHIP_API_KEYS` | none | Comma-separated. Required when `NODE_ENV=production`. Clients send `Authorization: Bearer <key>`. |
 | `LOG_LEVEL` | `info` | One of fatal, error, warn, info, debug, trace, silent. |
 
 The service uses the built-in `node:sqlite` module. Node can print an `ExperimentalWarning` for it. This is expected.
 
 `GET /health` returns `{"status":"ok","version":"<version>"}` and needs no auth.
+
+## Flags API
+
+Every `/api/v1` route needs `Authorization: Bearer <key>` with a key from `FLAGSHIP_API_KEYS`. Otherwise it returns 401. With no keys configured, every request gets 401. The optional `X-Actor` header names the caller (default `api-key`).
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/flags` | Create. 409 if the key exists, archived keys included. `enabled` can be set here only (default `false`). |
+| `GET /api/v1/flags` | List by key. Query: `tag`, `enabled`, `includeArchived`, `limit` (1-200, default 50), `cursor`. Returns `{items, nextCursor}`. |
+| `GET /api/v1/flags/:key` | Read one flag, archived ones too. |
+| `PATCH /api/v1/flags/:key` | Edit. Needs the current `version`; a stale one gives 409. `key`, `type` and `enabled` cannot change. An archived flag gives 409. |
+| `DELETE /api/v1/flags/:key` | Archive (soft delete). |
+| `POST /api/v1/flags/:key/restore` | Restore an archived flag. |
+
+Errors use `{"error":{"code","message","details?"}}`. Validation errors list `details` as `{path, message}`. A boolean flag created without `variants` gets `on=true` and `off=false`.

@@ -6,24 +6,40 @@ export class AppError extends Error {
     readonly statusCode: number,
     readonly code: string,
     message: string,
+    readonly details?: ErrorDetail[],
   ) {
     super(message);
     this.name = 'AppError';
   }
 }
 
-export interface ErrorBody {
-  error: { code: string; message: string };
+export interface ErrorDetail {
+  path: string;
+  message: string;
 }
 
-function send(reply: FastifyReply, status: number, code: string, message: string): void {
-  const body: ErrorBody = { error: { code, message } };
+export interface ErrorBody {
+  error: { code: string; message: string; details?: ErrorDetail[] };
+}
+
+export function zodDetails(err: ZodError, root: string): ErrorDetail[] {
+  return err.issues.map((i) => ({ path: i.path.join('.') || root, message: i.message }));
+}
+
+function send(
+  reply: FastifyReply,
+  status: number,
+  code: string,
+  message: string,
+  details?: ErrorDetail[],
+): void {
+  const body: ErrorBody = { error: { code, message, ...(details && { details }) } };
   void reply.status(status).send(body);
 }
 
 export function errorHandler(err: unknown, req: FastifyRequest, reply: FastifyReply): void {
   if (err instanceof AppError) {
-    return send(reply, err.statusCode, err.code, err.message);
+    return send(reply, err.statusCode, err.code, err.message, err.details);
   }
   const e = err as { statusCode?: number; code?: string; message?: string; validation?: unknown };
   if (err instanceof ZodError || e.validation) {

@@ -1,0 +1,147 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+
+const KEY = 'test-key-123456';
+const auth = { authorization: `Bearer ${KEY}` };
+let app: Awaited<ReturnType<typeof buildApp>>;
+afterEach(async () => {
+  await app.close();
+});
+
+const make = (env: Record<string, string> = {}) =>
+  buildApp(loadConfig({ FLAGSHIP_DB_PATH: ':memory:', LOG_LEVEL: 'silent', FLAGSHIP_API_KEYS: KEY, ...env }));
+const call = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, payload?: object) =>
+  app.inject({ method, url: `/api/v1/flags${url}`, headers: auth, payload });
+const create = (key: string, extra: object = {}) =>
+  call('POST', '', { key, name: key, type: 'boolean', ...extra });
+
+describe('flags API', () => {
+  it('returns 401 on every route without a valid key', async () => {
+    app = await make();
+    const routes: [string, string][] = [
+      ['POST', ''], ['GET', ''], ['GET', '/a'], ['PATCH', '/a'], ['DELETE', '/a'], ['POST', '/a/restore'],
+    ];
+    for (const [method, url] of routes) {
+      for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: KEY }]) {
+        const res = await app.inject({ method: method as 'GET', url: `/api/v1/flags${url}`, headers, payload: {} });
+        expect(res.statusCode, `${method} ${url}`).toBe(401);
+        expect(res.headers['www-authenticate']).toBe('Bearer');
+      }
+    }
+    expect((await app.inject('/health')).statusCode).toBe(200);
+  });
+
+  it('returns 401 for any key when none is configured', async () => {
+    app = await make({ FLAGSHIP_API_KEYS: '' });
+    expect((await call('GET', '')).statusCode).toBe(401);
+  });
+
+  it('creates a boolean flag with default variants', async () => {
+    app = await make();
+    const res = await create('new.flag');
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({
+      key: 'new.flag', version: 1, enabled: false, archived: false, defaultVariant: 'on', offVariant: 'off',
+      variants: [{ key: 'on', value: true }, { key: 'off', value: false }],
+    });
+    expect((await call('GET', '/new.flag')).json().key).toBe('new.flag');
+  });
+
+  it('rejects a duplicate key with 409', async () => {
+    app = await make();
+    await create('dup');
+    expect((await create('dup')).statusCode).toBe(409);
+  });
+
+  it.each([
+    ['bad key', { key: 'Bad Key' }, 'key'],
+    ['duplicate variants', { type: 'string', variants: [{ key: 'a', value: 'x' }, { key: 'a', value: 'y' }], defaultVariant: 'a', offVariant: 'a' }, 'variants.1.key'],
+    ['missing default variant', { type: 'string', variants: [{ key: 'a', value: 'x' }], defaultVariant: 'zz', offVariant: 'a' }, 'defaultVariant'],
+    ['value type mismatch', { type: 'number', variants: [{ key: 'a', value: 'x' }], defaultVariant: 'a', offVariant: 'a' }, 'variants.0.value'],
+  ])('rejects invalid body: %s', async (_name, body, path) => {
+    app = await make();
+    const res = await call('POST', '', { key: 'k', name: 'k', type: 'boolean', ...body });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('validation_error');
+    expect(res.json().error.details).toEqual([{ path, message: expect.any(String) }]);
+  });
+
+  it('returns 404 for unknown flags', async () => {
+    app = await make();
+    for (const [m, u, p] of [['GET', '/x'], ['PATCH', '/x', { version: 1, name: 'n' }], ['DELETE', '/x'], ['POST', '/x/restore']] as const) {
+      expect((await call(m, u, p)).statusCode, `${m} ${u}`).toBe(404);
+    }
+  });
+
+  it('updates with a version and rejects stale versions', async () => {
+    app = await make();
+    await create('v');
+    const ok = await call('PATCH', '/v', { version: 1, name: 'Renamed' });
+    expect(ok.json()).toMatchObject({ name: 'Renamed', version: 2 });
+    // The stale write must fail in the guarded UPDATE and leave the flag unchanged.
+    const stale = await call('PATCH', '/v', { version: 1, name: 'Other' });
+    expect(stale.statusCode).toBe(409);
+    expect((await call('GET', '/v')).json()).toEqual(ok.json());
+    const noop = await call('PATCH', '/v', { version: 2, name: 'Renamed' });
+    expect(noop.json()).toEqual(ok.json());
+    for (const extra of [{ key: 'z' }, { type: 'string' }, { enabled: true }]) {
+      expect((await call('PATCH', '/v', { version: 2, ...extra })).statusCode).toBe(400);
+    }
+  });
+
+  it('archives and restores', async () => {
+    app = await make();
+    await create('arch');
+    const gone = await call('DELETE', '/arch');
+    expect(gone.json()).toMatchObject({ archived: true, version: 2 });
+    expect((await call('GET', '')).json().items).toEqual([]);
+    expect((await call('GET', '?includeArchived=true')).json().items).toHaveLength(1);
+    expect((await call('PATCH', '/arch', { version: 2, name: 'n' })).statusCode).toBe(409);
+    const back = await call('POST', '/arch/restore');
+    expect(back.json()).toMatchObject({ archived: false, archivedAt: null, version: 3 });
+    expect((await call('PATCH', '/arch', { version: 3, name: 'n' })).statusCode).toBe(200);
+  });
+
+  it('pages and filters the list', async () => {
+    app = await make();
+    for (const k of ['a', 'b', 'c', 'd', 'e']) {
+      await create(k, { tags: k === 'b' || k === 'd' ? ['x'] : [], enabled: k === 'c' });
+    }
+    const seen: string[] = [];
+    let cursor = '';
+    for (;;) {
+      const body = (await call('GET', `?limit=2${cursor}`)).json();
+      seen.push(...body.items.map((f: { key: string }) => f.key));
+      if (!body.nextCursor) break;
+      cursor = `&cursor=${body.nextCursor}`;
+    }
+    expect(seen).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect((await call('GET', '?tag=x')).json().items.map((f: { key: string }) => f.key)).toEqual(['b', 'd']);
+    expect((await call('GET', '?enabled=true')).json().items.map((f: { key: string }) => f.key)).toEqual(['c']);
+    expect((await call('GET', '?limit=0')).statusCode).toBe(400);
+  });
+
+  it('never logs or returns the API key and logs no error for 4xx', async () => {
+    const lines: string[] = [];
+    const config = loadConfig({ FLAGSHIP_DB_PATH: ':memory:', LOG_LEVEL: 'info', FLAGSHIP_API_KEYS: KEY });
+    // buildApp owns the pino logger, which writes to stdout, so capture that.
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((c: string) => (lines.push(String(c)), true)) as typeof process.stdout.write;
+    try {
+      app = await buildApp(config);
+      const bodies = [
+        (await app.inject({ url: '/api/v1/flags', headers: { authorization: `Bearer ${KEY}x` } })).body,
+        (await call('GET', '/missing')).body,
+        (await call('POST', '', {})).body,
+      ];
+      expect(bodies.join('')).not.toContain(KEY);
+    } finally {
+      process.stdout.write = write;
+    }
+    const all = lines.join('');
+    expect(all).toContain('"req"');
+    expect(all).not.toContain(KEY);
+    for (const l of all.split('\n').filter(Boolean)) expect(JSON.parse(l).level).toBeLessThan(50);
+  });
+});

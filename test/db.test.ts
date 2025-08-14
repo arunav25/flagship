@@ -34,11 +34,10 @@ describe('openDatabase', () => {
 });
 
 describe('migrate', () => {
-  it('is idempotent with the empty production list', () => {
+  it('is idempotent with the production list', () => {
     const db = openDatabase(':memory:');
-    expect(migrations).toHaveLength(0);
-    expect(migrate(db)).toBe(0);
-    expect(migrate(db)).toBe(0);
+    expect(migrate(db)).toBe(migrations.length);
+    expect(migrate(db)).toBe(migrations.length);
     db.close();
   });
 
