@@ -6,13 +6,16 @@ import { errorHandler, notFoundHandler } from './errors.js';
 import authPlugin from './auth.js';
 import auditRoutes from './routes/audit.js';
 import flagRoutes from './routes/flags.js';
+import evaluateRoutes from './routes/evaluate.js';
 import healthRoutes from './routes/health.js';
+import { FlagCache, loadCache } from './store/cache.js';
 import { migrate, openDatabase } from './store/db.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
     db: DatabaseSync;
     config: Config;
+    flagCache: FlagCache;
   }
 }
 
@@ -54,6 +57,7 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
   }
   app.decorate('db', db);
   app.decorate('config', config);
+  app.decorate('flagCache', loadCache(db, app.log));
   app.addHook('onClose', async () => {
     db.close();
   });
@@ -72,6 +76,7 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
       await v1.register(authPlugin);
       await v1.register(flagRoutes, { prefix: '/flags' });
       await v1.register(auditRoutes, { prefix: '/audit' });
+      await v1.register(evaluateRoutes, { prefix: '/evaluate' });
     },
     { prefix: '/api/v1' },
   );
