@@ -137,6 +137,9 @@ describe('flags API', () => {
         (await app.inject({ url: '/api/v1/flags', headers: { authorization: `Bearer ${KEY}x` } })).body,
         (await call('GET', '/missing')).body,
         (await call('POST', '', {})).body,
+        (await create('leak')).body,
+        (await call('GET', '/leak/history')).body,
+        (await app.inject({ url: '/api/v1/audit', headers: auth })).body,
       ];
       expect(bodies.join('')).not.toContain(KEY);
     } finally {

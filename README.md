@@ -75,3 +75,14 @@ A condition is `{ attribute, operator, values }`. It matches if any one value ma
 | `exists`, `notExists` | the attribute is present or absent (no `values`) |
 
 A missing attribute matches only `notExists`. Regexes from users can be slow on hostile patterns; the length cap limits this but does not remove it.
+
+## Audit history
+
+Every effective create, update, archive, restore, enable, disable, kill and revive writes one event to `audit_events`, in the same transaction as the change. A no-op or a failed request writes nothing. Events are append-only: no route changes or deletes them, and database triggers reject `UPDATE` and `DELETE`. A future purge migration must drop those triggers on purpose.
+
+| Route | Notes |
+| --- | --- |
+| `GET /api/v1/flags/:key/history` | Events for one flag, newest first. 404 for a key that never existed. Query: `limit` (1-200, default 50), `cursor`. |
+| `GET /api/v1/audit` | All events, newest first. Query: `actor`, `action`, `from` (inclusive), `to` (exclusive, ISO 8601), `limit`, `cursor`. |
+
+Both return `{items, nextCursor}`. An event is `{id, flagKey, action, actor, reason, before, after, version, createdAt, diff}`. `before` is `null` on create. `before` and `after` are full flag snapshots, so they keep rule values and the kill reason. `diff` maps each changed field to `{from, to}` and ignores `version` and `updatedAt`. `reason` is set only for `kill`. `actor` comes from `X-Actor` (or `api-key`), so it is a hint, not proof. Flags that existed before the audit migration have no create event.

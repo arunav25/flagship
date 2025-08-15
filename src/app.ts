@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config.js';
 import { errorHandler, notFoundHandler } from './errors.js';
 import authPlugin from './auth.js';
+import auditRoutes from './routes/audit.js';
 import flagRoutes from './routes/flags.js';
 import healthRoutes from './routes/health.js';
 import { migrate, openDatabase } from './store/db.js';
@@ -70,6 +71,7 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
     async (v1) => {
       await v1.register(authPlugin);
       await v1.register(flagRoutes, { prefix: '/flags' });
+      await v1.register(auditRoutes, { prefix: '/audit' });
     },
     { prefix: '/api/v1' },
   );
