@@ -46,7 +46,7 @@ Every `/api/v1` route needs `Authorization: Bearer <key>` with a key from `FLAGS
 | `POST /api/v1/flags/:key/enable` | Set `enabled` to true. |
 | `POST /api/v1/flags/:key/disable` | Set `enabled` to false. |
 
-Kill, revive, enable and disable are idempotent: a repeat returns 200 with no version bump. They return 409 on an archived flag. `killedBy` comes from the unauthenticated `X-Actor` header, so treat it as a hint, not proof of identity. The evaluator will apply the precedence killed > disabled > rules > fallthrough.
+Kill, revive, enable and disable are idempotent: a repeat returns 200 with no version bump. They return 409 on an archived flag. `killedBy` comes from the unauthenticated `X-Actor` header, so treat it as a hint, not proof of identity. The evaluator applies the precedence killed > disabled > rules > fallthrough.
 
 Errors use `{"error":{"code","message","details?"}}`. Validation errors list `details` as `{path, message}`. A boolean flag created without `variants` gets `on=true` and `off=false`.
 
@@ -75,6 +75,21 @@ A condition is `{ attribute, operator, values }`. It matches if any one value ma
 | `exists`, `notExists` | the attribute is present or absent (no `values`) |
 
 A missing attribute matches only `notExists`. Regexes from users can be slow on hostile patterns; the length cap limits this but does not remove it.
+
+## Evaluate
+
+| Route | Notes |
+| --- | --- |
+| `POST /api/v1/evaluate` | Body `{flagKey, context}`. Returns `{flagKey, variant, value, reason, ruleId?, version}`. 404 for an unknown or archived flag. |
+| `POST /api/v1/evaluate/batch` | Body `{context, flagKeys?}` (at most 200 keys). Returns `{items}` in request order, without duplicates. Omit `flagKeys` to evaluate every non-archived flag, sorted by key. An unknown or archived key gives `{flagKey, variant: null, value: null, reason: "NOT_FOUND"}`. |
+
+`reason` is `KILLED` or `DISABLED` (both serve `offVariant`), `RULE_MATCH` (with the rule's `ruleId`), or `FALLTHROUGH`. The first one that applies wins, in that order.
+
+The context is `{key, ...attributes}`: `key` is a string of 1-256 characters, there are at most 64 attributes, strings are at most 1024 characters, and arrays hold at most 50 scalars. Nested objects and `null` give 400.
+
+A rollout buckets by `bucketBy`, or by `key` when unset. If a named `bucketBy` attribute is absent or is an array, the request gets the rollout's first variant and the server logs one warning per flag. The log has the flag key and attribute name, never the value.
+
+Evaluation reads an in-memory cache of flag definitions, loaded at start and refreshed in the same request as every flag write. One process owns the database, so edit the file only while the server is stopped; a restart reloads the cache. Batch without `flagKeys` costs one evaluation per flag.
 
 ## Audit history
 

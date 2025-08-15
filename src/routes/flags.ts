@@ -126,7 +126,7 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
    */
   const audited = (req: FastifyRequest, action: AuditAction, key: string, reason: string | null, body: () => Flag): Flag => {
     const now = new Date();
-    return transaction(app.db, () => {
+    const flag = transaction(app.db, () => {
       const before = getFlag(app.db, key) ?? null;
       const after = body();
       if (before === null || after.version !== before.version) {
@@ -134,6 +134,9 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
       }
       return after;
     });
+    // Refresh before the response is sent. A failed transaction throws above and leaves the cache alone.
+    app.flagCache.refresh(key);
+    return flag;
   };
   const need = (key: string): Flag => getFlag(app.db, key) ?? ((): never => { throw notFound(key); })();
 
