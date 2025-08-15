@@ -41,6 +41,12 @@ Every `/api/v1` route needs `Authorization: Bearer <key>` with a key from `FLAGS
 | `PATCH /api/v1/flags/:key` | Edit. Needs the current `version`; a stale one gives 409. `key`, `type` and `enabled` cannot change. An archived flag gives 409. |
 | `DELETE /api/v1/flags/:key` | Archive (soft delete). |
 | `POST /api/v1/flags/:key/restore` | Restore an archived flag. |
+| `POST /api/v1/flags/:key/kill` | Kill switch. Body `{"reason": string}` (3-500 chars, required). Sets `killed`, `killedReason`, `killedAt`, `killedBy`. |
+| `POST /api/v1/flags/:key/revive` | Clear the kill switch. |
+| `POST /api/v1/flags/:key/enable` | Set `enabled` to true. |
+| `POST /api/v1/flags/:key/disable` | Set `enabled` to false. |
+
+Kill, revive, enable and disable are idempotent: a repeat returns 200 with no version bump. They return 409 on an archived flag. `killedBy` comes from the unauthenticated `X-Actor` header, so treat it as a hint, not proof of identity. The evaluator will apply the precedence killed > disabled > rules > fallthrough.
 
 Errors use `{"error":{"code","message","details?"}}`. Validation errors list `details` as `{path, message}`. A boolean flag created without `variants` gets `on=true` and `off=false`.
 

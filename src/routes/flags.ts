@@ -8,6 +8,8 @@ import {
   getFlag,
   listFlags,
   setArchived,
+  setEnabled,
+  setKilled,
   updateFlag,
   type Flag,
   type FlagDefinition,
@@ -45,6 +47,8 @@ const patchBody = z.strictObject({
   version: z.number().int().positive(),
   ...z.object(fields).partial().shape,
 });
+
+const killBody = z.strictObject({ reason: z.string().trim().min(3).max(500) });
 
 const listQuery = z.object({
   tag: z.string().min(1).optional(),
@@ -179,4 +183,25 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { key: string } }>('/:key/restore', async (req) => {
     return setArchived(app.db, req.params.key, false, new Date()) ?? need(req.params.key);
   });
+
+  /** 404 for a missing key, then 409 for an archived one, then the guarded write. */
+  const lifecycle = (key: string, apply: (now: Date) => Flag | undefined): Flag => {
+    if (need(key).archived) throw new AppError(409, 'archived', 'Flag is archived; restore it first');
+    return apply(new Date()) ?? need(key);
+  };
+
+  app.post<{ Params: { key: string } }>('/:key/kill', async (req) => {
+    need(req.params.key);
+    const { reason } = parse(killBody, req.body, 'body');
+    return lifecycle(req.params.key, (now) => setKilled(app.db, req.params.key, { reason, by: req.actor }, now));
+  });
+
+  app.post<{ Params: { key: string } }>('/:key/revive', async (req) =>
+    lifecycle(req.params.key, (now) => setKilled(app.db, req.params.key, null, now)));
+
+  app.post<{ Params: { key: string } }>('/:key/enable', async (req) =>
+    lifecycle(req.params.key, (now) => setEnabled(app.db, req.params.key, true, now)));
+
+  app.post<{ Params: { key: string } }>('/:key/disable', async (req) =>
+    lifecycle(req.params.key, (now) => setEnabled(app.db, req.params.key, false, now)));
 }
