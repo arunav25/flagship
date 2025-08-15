@@ -1,8 +1,12 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { serveSchema, serveVariantProblems } from '../rollout.js';
 import { ruleProblems, rulesSchema } from '../rules.js';
 import { AppError, zodDetails, type ErrorDetail } from '../errors.js';
+import { transaction } from '../store/db.js';
+import {
+  decodeCursor, pageQuery, listEvents, recordEvent, toPage, type AuditAction,
+} from '../store/audit.js';
 import {
   createFlag,
   getFlag,
@@ -116,6 +120,21 @@ const definitionOf = ({ name, description, type, variants, defaultVariant, offVa
 
 export default async function flagRoutes(app: FastifyInstance): Promise<void> {
   const notFound = (key: string) => new AppError(404, 'not_found', `Flag "${key}" not found`);
+  /**
+   * Runs a mutation and its audit event in one transaction. An error rolls both back. The event is
+   * written only when the flag is new or its version changed, so no-ops leave no trace.
+   */
+  const audited = (req: FastifyRequest, action: AuditAction, key: string, reason: string | null, body: () => Flag): Flag => {
+    const now = new Date();
+    return transaction(app.db, () => {
+      const before = getFlag(app.db, key) ?? null;
+      const after = body();
+      if (before === null || after.version !== before.version) {
+        recordEvent(app.db, { action, actor: req.actor, reason, before, after, now });
+      }
+      return after;
+    });
+  };
   const need = (key: string): Flag => getFlag(app.db, key) ?? ((): never => { throw notFound(key); })();
 
   app.post('/', async (req, reply) => {
@@ -136,7 +155,9 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
     };
     const problems = validateDefinition(def);
     if (problems.length) throw invalid(problems);
-    return reply.status(201).send(createFlag(app.db, { key: b.key, enabled: b.enabled, ...toStored(def) }, new Date()));
+    const created = audited(req, 'create', b.key, null, () =>
+      createFlag(app.db, { key: b.key, enabled: b.enabled, ...toStored(def) }, new Date()));
+    return reply.status(201).send(created);
   });
 
   app.get('/', async (req) => {
@@ -157,11 +178,25 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
 
   app.get<{ Params: { key: string } }>('/:key', async (req) => need(req.params.key));
 
+  app.get<{ Params: { key: string } }>('/:key/history', async (req) => {
+    const r = pageQuery.safeParse(req.query ?? {});
+    if (!r.success) throw invalid(zodDetails(r.error, 'query'));
+    const { limit, cursor } = r.data;
+    const before = cursor === undefined ? undefined : decodeCursor(cursor);
+    const rows = listEvents(app.db, { flagKey: req.params.key }, limit + 1, before);
+    if (rows.length === 0 && !getFlag(app.db, req.params.key)) throw notFound(req.params.key);
+    return toPage(rows, limit);
+  });
+
   app.patch<{ Params: { key: string } }>('/:key', async (req) => {
     const { version, ...changes } = parse(patchBody, req.body, 'body');
     if (Object.keys(changes).length === 0) throw invalid([{ path: 'body', message: 'No editable field given' }]);
+    return audited(req, 'update', req.params.key, null, () => patch(req.params.key, version, changes));
+  });
+
+  const patch = (key: string, version: number, changes: Partial<FlagDefinition>): Flag => {
     // Read, merge, validate and write run with no await between them.
-    const current = need(req.params.key);
+    const current = need(key);
     const merged: FlagDefinition = { ...definitionOf(current), ...changes };
     const stored = toStored(merged);
     const problems = validateDefinition(merged);
@@ -174,34 +209,38 @@ export default async function flagRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(409, 'conflict', 'Version does not match');
     }
     return need(current.key);
-  });
+  };
 
   app.delete<{ Params: { key: string } }>('/:key', async (req) => {
-    return setArchived(app.db, req.params.key, true, new Date()) ?? need(req.params.key);
+    const key = req.params.key;
+    return audited(req, 'archive', key, null, () => setArchived(app.db, key, true, new Date()) ?? need(key));
   });
 
   app.post<{ Params: { key: string } }>('/:key/restore', async (req) => {
-    return setArchived(app.db, req.params.key, false, new Date()) ?? need(req.params.key);
+    const key = req.params.key;
+    return audited(req, 'restore', key, null, () => setArchived(app.db, key, false, new Date()) ?? need(key));
   });
 
   /** 404 for a missing key, then 409 for an archived one, then the guarded write. */
-  const lifecycle = (key: string, apply: (now: Date) => Flag | undefined): Flag => {
-    if (need(key).archived) throw new AppError(409, 'archived', 'Flag is archived; restore it first');
-    return apply(new Date()) ?? need(key);
+  const lifecycle = (req: FastifyRequest, action: AuditAction, key: string, reason: string | null, apply: (now: Date) => Flag | undefined): Flag => {
+    return audited(req, action, key, reason, () => {
+      if (need(key).archived) throw new AppError(409, 'archived', 'Flag is archived; restore it first');
+      return apply(new Date()) ?? need(key);
+    });
   };
 
   app.post<{ Params: { key: string } }>('/:key/kill', async (req) => {
     need(req.params.key);
     const { reason } = parse(killBody, req.body, 'body');
-    return lifecycle(req.params.key, (now) => setKilled(app.db, req.params.key, { reason, by: req.actor }, now));
+    return lifecycle(req, 'kill', req.params.key, reason, (now) => setKilled(app.db, req.params.key, { reason, by: req.actor }, now));
   });
 
   app.post<{ Params: { key: string } }>('/:key/revive', async (req) =>
-    lifecycle(req.params.key, (now) => setKilled(app.db, req.params.key, null, now)));
+    lifecycle(req, 'revive', req.params.key, null, (now) => setKilled(app.db, req.params.key, null, now)));
 
   app.post<{ Params: { key: string } }>('/:key/enable', async (req) =>
-    lifecycle(req.params.key, (now) => setEnabled(app.db, req.params.key, true, now)));
+    lifecycle(req, 'enable', req.params.key, null, (now) => setEnabled(app.db, req.params.key, true, now)));
 
   app.post<{ Params: { key: string } }>('/:key/disable', async (req) =>
-    lifecycle(req.params.key, (now) => setEnabled(app.db, req.params.key, false, now)));
+    lifecycle(req, 'disable', req.params.key, null, (now) => setEnabled(app.db, req.params.key, false, now)));
 }

@@ -38,6 +38,30 @@ export const migrations: readonly Migration[] = [
       `);
     },
   },
+  {
+    name: 'create_audit_events',
+    up(db) {
+      db.exec(`
+        CREATE TABLE audit_events (
+          id         INTEGER PRIMARY KEY AUTOINCREMENT,
+          flag_key   TEXT NOT NULL,
+          action     TEXT NOT NULL CHECK (action IN ('create','update','archive','restore','enable','disable','kill','revive')),
+          actor      TEXT NOT NULL,
+          reason     TEXT,
+          before     TEXT,
+          after      TEXT NOT NULL,
+          version    INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX audit_events_flag ON audit_events(flag_key, id);
+        CREATE INDEX audit_events_created ON audit_events(created_at);
+        CREATE TRIGGER audit_events_no_update BEFORE UPDATE ON audit_events
+          BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
+        CREATE TRIGGER audit_events_no_delete BEFORE DELETE ON audit_events
+          BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
+      `);
+    },
+  },
 ];
 
 export function openDatabase(path: string): DatabaseSync {
@@ -80,4 +104,17 @@ export function migrate(db: DatabaseSync, list: readonly Migration[] = migration
     }
   }
   return userVersion(db);
+}
+
+/** Runs fn in BEGIN IMMEDIATE ... COMMIT. Rolls back and rethrows on error. Not re-entrant. */
+export function transaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
