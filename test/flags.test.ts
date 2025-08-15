@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
@@ -226,6 +229,74 @@ describe('flags API', () => {
       expect(same.json().version).toBe(1);
       const changed = await call('PATCH', '/r', { version: 1, rules: [] });
       expect(changed.json()).toMatchObject({ version: 2, rules: [] });
+    });
+  });
+
+  describe('kill switch and enable/disable', () => {
+    const kill = (k: string, payload?: object, actor?: string) =>
+      app.inject({ method: 'POST', url: `/api/v1/flags/${k}/kill`, headers: { ...auth, ...(actor && { 'x-actor': actor }) }, payload });
+
+    it.each([
+      ['missing', undefined],
+      ['empty', { reason: '' }],
+      ['too short', { reason: 'ab' }],
+      ['too long', { reason: 'x'.repeat(501) }],
+    ])('rejects a %s reason with 400', async (_n, body) => {
+      app = await make();
+      await create('k');
+      const res = await kill('k', body);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('validation_error');
+      expect((await call('GET', '/k')).json()).toMatchObject({ killed: false, version: 1 });
+    });
+
+    it('kills and revives once, and repeats change nothing', async () => {
+      app = await make();
+      await create('k', { enabled: true });
+      const first = (await kill('k', { reason: 'bad deploy' }, 'alice')).json();
+      expect(first).toMatchObject({ killed: true, killedReason: 'bad deploy', killedBy: 'alice', version: 2, enabled: true });
+      expect(new Date(first.killedAt).toISOString()).toBe(first.killedAt);
+      expect((await kill('k', { reason: 'other' }, 'bob')).json()).toEqual(first);
+      expect((await kill('k', {})).statusCode).toBe(400);
+      const revived = (await call('POST', '/k/revive')).json();
+      expect(revived).toMatchObject({ killed: false, killedReason: null, killedAt: null, killedBy: null, version: 3 });
+      expect((await call('POST', '/k/revive')).json()).toEqual(revived);
+      expect((await kill('k', { reason: 'x'.repeat(500) })).json()).toMatchObject({ killedBy: 'api-key', version: 4 });
+    });
+
+    it('enables and disables with one version bump each', async () => {
+      app = await make();
+      await create('e');
+      expect((await call('POST', '/e/disable')).json().version).toBe(1);
+      expect((await call('POST', '/e/enable')).json()).toMatchObject({ enabled: true, version: 2 });
+      expect((await call('POST', '/e/enable')).json().version).toBe(2);
+      expect((await call('POST', '/e/disable')).json()).toMatchObject({ enabled: false, version: 3 });
+    });
+
+    it('returns 404 for an unknown key and 409 on an archived flag', async () => {
+      app = await make();
+      await create('a');
+      await call('DELETE', '/a');
+      for (const action of ['kill', 'revive', 'enable', 'disable']) {
+        const body = action === 'kill' ? { reason: 'because' } : undefined;
+        expect((await call('POST', `/a/${action}`, body)).statusCode, action).toBe(409);
+        expect((await call('POST', `/nope/${action}`, body)).statusCode, action).toBe(404);
+      }
+    });
+
+    it('keeps kill state after the database is reopened', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'flagship-'));
+      try {
+        app = await make({ FLAGSHIP_DB_PATH: join(dir, 'f.db') });
+        await create('p');
+        const killed = (await kill('p', { reason: 'persist me' }, 'alice')).json();
+        await app.close();
+        app = await make({ FLAGSHIP_DB_PATH: join(dir, 'f.db') });
+        expect((await call('GET', '/p')).json()).toEqual(killed);
+      } finally {
+        await app.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 });

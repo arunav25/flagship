@@ -32,6 +32,10 @@ export interface Flag extends FlagDefinition {
   createdAt: string;
   updatedAt: string;
   archivedAt: string | null;
+  killed: boolean;
+  killedReason: string | null;
+  killedAt: string | null;
+  killedBy: string | null;
 }
 export interface ListOptions {
   tag?: string;
@@ -50,6 +54,10 @@ interface Row {
   created_at: string;
   updated_at: string;
   archived_at: string | null;
+  killed: number;
+  killed_reason: string | null;
+  killed_at: string | null;
+  killed_by: string | null;
 }
 
 export function rowToFlag(r: Row): Flag {
@@ -65,6 +73,10 @@ export function rowToFlag(r: Row): Flag {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     archivedAt: r.archived_at,
+    killed: r.killed === 1,
+    killedReason: r.killed_reason,
+    killedAt: r.killed_at,
+    killedBy: r.killed_by,
   };
 }
 
@@ -140,5 +152,42 @@ export function setArchived(
   db.prepare(
     'UPDATE flags SET archived = ?, archived_at = ?, version = version + 1, updated_at = ? WHERE key = ? AND archived = ?',
   ).run(archived ? 1 : 0, archived ? ts : null, ts, key, archived ? 0 : 1);
+  return getFlag(db, key);
+}
+
+/**
+ * Kills (`kill` given) or revives (`null`). Does nothing when the flag is archived or already in
+ * the target state, so a caller can tell by comparing `version`. The reason is untrusted text.
+ */
+export function setKilled(
+  db: DatabaseSync,
+  key: string,
+  kill: { reason: string; by: string } | null,
+  now: Date,
+): Flag | undefined {
+  const ts = now.toISOString();
+  if (kill) {
+    db.prepare(
+      'UPDATE flags SET killed = 1, killed_reason = ?, killed_at = ?, killed_by = ?, version = version + 1, updated_at = ? WHERE key = ? AND archived = 0 AND killed = 0',
+    ).run(kill.reason, ts, kill.by, ts, key);
+  } else {
+    db.prepare(
+      'UPDATE flags SET killed = 0, killed_reason = NULL, killed_at = NULL, killed_by = NULL, version = version + 1, updated_at = ? WHERE key = ? AND archived = 0 AND killed = 1',
+    ).run(ts, key);
+  }
+  return getFlag(db, key);
+}
+
+/** Enables or disables. Does nothing when the flag is archived or already in the target state. */
+export function setEnabled(
+  db: DatabaseSync,
+  key: string,
+  enabled: boolean,
+  now: Date,
+): Flag | undefined {
+  const v = enabled ? 1 : 0;
+  db.prepare(
+    'UPDATE flags SET enabled = ?, version = version + 1, updated_at = ? WHERE key = ? AND archived = 0 AND enabled <> ?',
+  ).run(v, now.toISOString(), key, v);
   return getFlag(db, key);
 }

@@ -27,6 +27,17 @@ export const migrations: readonly Migration[] = [
       `);
     },
   },
+  {
+    name: 'add_flag_kill_switch',
+    up(db) {
+      db.exec(`
+        ALTER TABLE flags ADD COLUMN killed        INTEGER NOT NULL DEFAULT 0 CHECK (killed IN (0,1));
+        ALTER TABLE flags ADD COLUMN killed_reason TEXT;
+        ALTER TABLE flags ADD COLUMN killed_at     TEXT;
+        ALTER TABLE flags ADD COLUMN killed_by     TEXT;
+      `);
+    },
+  },
 ];
 
 export function openDatabase(path: string): DatabaseSync {
