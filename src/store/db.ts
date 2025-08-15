@@ -62,6 +62,23 @@ export const migrations: readonly Migration[] = [
       `);
     },
   },
+  {
+    name: 'create_exposures',
+    up(db) {
+      db.exec(`
+        CREATE TABLE exposures (
+          id           INTEGER PRIMARY KEY AUTOINCREMENT,
+          flag_key     TEXT NOT NULL,
+          variant      TEXT NOT NULL,
+          unit_hash    TEXT NOT NULL,
+          reason       TEXT NOT NULL CHECK (reason IN ('KILLED','DISABLED','RULE_MATCH','FALLTHROUGH')),
+          flag_version INTEGER NOT NULL,
+          created_at   TEXT NOT NULL
+        );
+        CREATE INDEX exposures_flag_created ON exposures(flag_key, created_at);
+      `);
+    },
+  },
 ];
 
 export function openDatabase(path: string): DatabaseSync {

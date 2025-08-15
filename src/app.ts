@@ -7,8 +7,10 @@ import authPlugin from './auth.js';
 import auditRoutes from './routes/audit.js';
 import flagRoutes from './routes/flags.js';
 import evaluateRoutes from './routes/evaluate.js';
+import exposuresRoutes from './routes/exposures.js';
 import healthRoutes from './routes/health.js';
 import { FlagCache, loadCache } from './store/cache.js';
+import { ExposureTracker } from './store/exposures.js';
 import { migrate, openDatabase } from './store/db.js';
 
 declare module 'fastify' {
@@ -16,6 +18,7 @@ declare module 'fastify' {
     db: DatabaseSync;
     config: Config;
     flagCache: FlagCache;
+    exposures: ExposureTracker;
   }
 }
 
@@ -58,8 +61,13 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
   app.decorate('db', db);
   app.decorate('config', config);
   app.decorate('flagCache', loadCache(db, app.log));
+  app.decorate('exposures', new ExposureTracker(db, app.log));
   app.addHook('onClose', async () => {
     db.close();
+  });
+  // onClose hooks run in reverse order: this one flushes while the database is still open.
+  app.addHook('onClose', async () => {
+    app.exposures.close();
   });
   app.addHook('onSend', async (req, reply) => {
     void reply.header('x-request-id', req.id);
@@ -75,6 +83,7 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
     async (v1) => {
       await v1.register(authPlugin);
       await v1.register(flagRoutes, { prefix: '/flags' });
+      await v1.register(exposuresRoutes, { prefix: '/flags' });
       await v1.register(auditRoutes, { prefix: '/audit' });
       await v1.register(evaluateRoutes, { prefix: '/evaluate' });
     },
