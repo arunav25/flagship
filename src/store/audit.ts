@@ -51,7 +51,7 @@ export function decodeCursor(c: string): number {
   return Number(text);
 }
 
-const iso = z.iso.datetime({ offset: true }).transform((v) => new Date(v).toISOString());
+export const iso = z.iso.datetime({ offset: true }).transform((v) => new Date(v).toISOString());
 
 /** Shared by both read routes. */
 export const pageQuery = z.object({

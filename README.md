@@ -91,6 +91,18 @@ A rollout buckets by `bucketBy`, or by `key` when unset. If a named `bucketBy` a
 
 Evaluation reads an in-memory cache of flag definitions, loaded at start and refreshed in the same request as every flag write. One process owns the database, so edit the file only while the server is stopped; a restart reloads the cache. Batch without `flagKeys` costs one evaluation per flag.
 
+## Exposures
+
+Add `?track=true` to `POST /api/v1/evaluate` or `/evaluate/batch` to record which variant a unit saw. Responses do not change. `track` must be `true` or `false`, else 400. `NOT_FOUND` is never recorded.
+
+The unit is the rollout's bucketing value, or the context `key` when no rollout decided. If a rollout's `bucketBy` attribute is absent, nothing is recorded. The unit is hashed with SHA-256 before it is buffered, and only the hash is stored. The hash has no salt, so a guessable unit (such as a small integer id) can be reversed by brute force.
+
+Exposures are buffered in memory and written in one transaction every second, at 500 events, and on shutdown. If a write fails, the server logs the count and drops that batch. The same (flag, unit, variant) is recorded once per hour. This memory is lost on restart, so a restart can record a duplicate.
+
+| Route | Notes |
+| --- | --- |
+| `GET /api/v1/flags/:key/exposures` | Query: `from` (inclusive), `to` (exclusive), ISO 8601, both optional. Returns `{flagKey, from, to, total, uniqueUnits, variants, reasons}`, where `variants` and `reasons` map names to counts. 404 for a key that never existed. |
+
 ## Audit history
 
 Every effective create, update, archive, restore, enable, disable, kill and revive writes one event to `audit_events`, in the same transaction as the change. A no-op or a failed request writes nothing. Events are append-only: no route changes or deletes them, and database triggers reject `UPDATE` and `DELETE`. A future purge migration must drop those triggers on purpose.

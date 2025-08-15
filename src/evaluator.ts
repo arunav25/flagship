@@ -23,11 +23,15 @@ function unitOf(serve: Extract<Serve, { rollout: unknown }>, context: Context): 
 /**
  * Pure and synchronous. Precedence: killed, disabled, first matching rule, fallthrough.
  * `warnOnce` is called when a named bucketBy attribute cannot be used as a unit.
+ * `exposure`, when given, receives the exposure unit: the rollout's bucketing value, or the
+ * context key when no rollout decided. It stays unset (and `skip` is true) when a rollout
+ * could not use its bucketBy attribute.
  */
 export function evaluate(
   flag: Flag,
   context: Context,
   warnOnce: (flagKey: string, attribute: string) => void,
+  exposure?: { unit?: string; skip?: boolean },
 ): Evaluation {
   const done = (variant: string, reason: Reason, ruleId?: string): Evaluation => ({
     flagKey: flag.key,
@@ -37,6 +41,7 @@ export function evaluate(
     ...(ruleId !== undefined && { ruleId }),
     version: flag.version,
   });
+  if (exposure) exposure.unit = context.key;
   if (flag.killed) return done(flag.offVariant, 'KILLED');
   if (!flag.enabled) return done(flag.offVariant, 'DISABLED');
 
@@ -49,9 +54,14 @@ export function evaluate(
     const unit = unitOf(serve, context);
     if (unit === undefined) {
       warnOnce(flag.key, serve.rollout.bucketBy as string);
+      if (exposure) {
+        exposure.unit = undefined;
+        exposure.skip = true;
+      }
       variant = serve.rollout.weights[0]!.variant;
     } else {
       variant = pickVariant(serve, flag.key, unit);
+      if (exposure) exposure.unit = unit;
     }
   }
   return rule ? done(variant, 'RULE_MATCH', rule.id) : done(variant, 'FALLTHROUGH');
